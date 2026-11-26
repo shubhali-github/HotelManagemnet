@@ -1,0 +1,255 @@
+rules_version = '2';
+// ONE hotel per Firebase project (doc hotels/main), with BRANCHES.
+//   superadmins/{uid}                 -> software owner: sets up the hotel, branding, features, branch rules
+//   hotels/main                       -> branding, features, screens, perms, branchMode, billSeries (public read: login & QR pages)
+//   hotelPrivate/main                 -> owner phone, plan, notes (super admin only)
+//   hotels/main/staff|leaves|customers|counters        -> hotel-wide (staff have a branchId; owner = role admin, all branches)
+//   hotels/main/branches/{bid}/dishes|ingredients|tables|rooms|orders|bills|counters|audit|guestOrders -> per branch
+// Roles: admin = OWNER (every branch) · manager = BRANCH MANAGER (own branch, only when branchMode == 'managers')
+//        biller / waiter / cook = staff of one branch.
+// Money rules: sequential bill numbers per FY (one series or per branch), paid bills locked (only owner/manager VOID
+// with a reason), nothing about sales can be deleted, audit log is write-once.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function superPath() { return /databases/$(database)/documents/superadmins/$(request.auth.uid); }
+    function isSuper() { return signedIn() && exists(superPath()); }
+    function setupPath() { return /databases/$(database)/documents/settings/setup; }
+    function onlyChanges(fields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+    }
+
+    // ---------- first run: the very first account becomes SUPER ADMIN ----------
+    match /settings/setup {
+      allow read: if true;
+      allow create: if signedIn() && !exists(setupPath()) && existsAfter(superPath());
+      allow update, delete: if false;
+    }
+    match /superadmins/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isSuper());
+      allow create: if (signedIn() && request.auth.uid == uid && !exists(setupPath()) && existsAfter(setupPath()))
+        || isSuper();
+      allow update, delete: if isSuper();
+    }
+
+    match /hotelPrivate/{hid} {
+      allow read, write: if isSuper();
+    }
+
+    // ---------- the hotel ----------
+    match /hotels/{hid} {
+      function hotel() { return get(/databases/$(database)/documents/hotels/$(hid)).data; }
+      function staffPath() { return /databases/$(database)/documents/hotels/$(hid)/staff/$(request.auth.uid); }
+      function me() { return get(staffPath()).data; }
+      // Active staff of an active hotel (super admin always passes)
+      function isStaff() {
+        return isSuper() || (signedIn() && exists(staffPath()) && me().active == true && hotel().active == true);
+      }
+      function myRole() { return isSuper() ? 'super' : me().role; }
+      // OWNER (admin) manages every branch
+      function isOwner() { return isSuper() || (isStaff() && me().role == 'admin'); }
+      // works in this branch
+      function inBranch(bid) { return isOwner() || (isStaff() && me().get('branchId', '') == bid); }
+      // manages this branch: owner, or a Branch Manager when the super admin allowed managers
+      function managesBranch(bid) {
+        return isOwner() || (isStaff() && hotel().get('branchMode', 'owner') == 'managers'
+          && me().role == 'manager' && me().get('branchId', '') == bid);
+      }
+      function feature(name) { return hotel().features[name] == true; }
+      // Billing permissions chosen by the super admin (hotel.perms).
+      function perms() { return hotel().get('perms', {}); }
+      function roleIn(bid, key, dflt) { return managesBranch(bid) || (inBranch(bid) && myRole() in perms().get(key, dflt)); }
+      function canBill(bid) { return roleIn(bid, 'billRoles', ['admin', 'biller', 'waiter']); }
+      function canDiscount(bid) { return roleIn(bid, 'discountRoles', ['admin', 'biller']); }
+      function maxDiscount() { return perms().get('maxDiscountPct', 10); }
+      function perBranchSeries() { return hotel().get('billSeries', 'single') == 'branch'; }
+      function branchDoc(bid, name, id) { return /databases/$(database)/documents/hotels/$(hid)/branches/$(bid)/$(name)/$(id); }
+      function hotelCounter(fy) { return /databases/$(database)/documents/hotels/$(hid)/counters/$(fy); }
+      function discountOk(bid, d) {
+        return d.discount == 0 || managesBranch(bid)
+          || (canDiscount(bid) && d.discount <= d.subtotal * maxDiscount() / 100);
+      }
+
+      allow get: if true;            // branding/features (no secrets)
+      allow list: if isSuper();
+      allow create, delete: if isSuper() && hid == 'main';
+      // Owner may edit bill details; name, logo, colours, features, screens, branch rules are super admin only.
+      allow update: if isSuper()
+        || (isOwner() && onlyChanges(['address', 'phone', 'gstin', 'gstPercent', 'upi', 'footer', 'fssai', 'taxMode', 'billPrefix', 'printWidth', 'updatedAt']));
+
+      // ---------- hotel-wide ----------
+      match /staff/{sid} {
+        allow read: if isStaff() || (signedIn() && request.auth.uid == sid);
+        allow create: if isOwner()
+          || (managesBranch(request.resource.data.get('branchId', '')) && request.resource.data.role in ['waiter', 'cook', 'biller']);
+        allow update: if isOwner()
+          || (managesBranch(resource.data.get('branchId', '')) && resource.data.role in ['waiter', 'cook', 'biller']
+              && request.resource.data.role in ['waiter', 'cook', 'biller']
+              && request.resource.data.get('branchId', '') == resource.data.get('branchId', ''));
+        allow delete: if isOwner();
+      }
+
+      match /leaves/{id} {
+        allow read: if isOwner() || managesBranch(resource.data.get('branchId', '')) || (isStaff() && resource.data.staffId == request.auth.uid);
+        allow create: if isOwner() || managesBranch(request.resource.data.get('branchId', ''))
+          || (isStaff() && feature('leave') && request.resource.data.staffId == request.auth.uid
+              && request.resource.data.status == 'pending');
+        allow update: if isOwner() || managesBranch(resource.data.get('branchId', ''));
+        allow delete: if isOwner() || managesBranch(resource.data.get('branchId', ''))
+          || (isStaff() && resource.data.staffId == request.auth.uid && resource.data.status == 'pending');
+      }
+
+      // Customer book (shared by all branches): id = 10-digit mobile number.
+      match /customers/{phone} {
+        allow read: if isStaff();
+        allow create, update: if isStaff() && phone.matches('^[6-9][0-9]{9}$')
+          && request.resource.data.phone == phone;
+        allow delete: if isOwner();
+      }
+
+      // ONE bill-number series for the whole hotel: counters/<fy> { next, lastBranch }
+      match /counters/{fy} {
+        allow read: if isStaff();
+        allow create: if !perBranchSeries() && canBill(request.resource.data.lastBranch)
+          && request.resource.data.next == 2
+          && existsAfter(branchDoc(request.resource.data.lastBranch, 'bills', fy + '_1'));
+        allow update: if !perBranchSeries() && canBill(request.resource.data.lastBranch)
+          && request.resource.data.next == resource.data.next + 1
+          && existsAfter(branchDoc(request.resource.data.lastBranch, 'bills', fy + '_' + string(resource.data.next)));
+        allow delete: if false;
+      }
+
+      // ---------- branches ----------
+      match /branches/{bid} {
+        allow get: if true;
+        allow list: if isStaff();
+        allow create: if isOwner();
+        allow update: if isOwner()
+          || (managesBranch(bid) && onlyChanges(['address', 'phone', 'gstin', 'fssai', 'upi', 'billPrefix', 'updatedAt']));
+        allow delete: if false;
+
+        // Menu is readable by guests when QR ordering is on.
+        match /dishes/{id} {
+          allow read: if inBranch(bid) || feature('qrOrdering');
+          allow create, delete: if managesBranch(bid);
+          allow update: if managesBranch(bid) || (inBranch(bid) && onlyChanges(['orderCount', 'available', 'updatedAt']));
+        }
+        match /ingredients/{id} {
+          allow read: if inBranch(bid) || feature('qrOrdering');
+          allow create, delete: if managesBranch(bid);
+          allow update: if managesBranch(bid) || (inBranch(bid) && onlyChanges(['available', 'offByStock', 'updatedAt']));
+        }
+        // Inventory: items are added / edited by the owner or branch manager; staff given the screen
+        // only change the quantity (stock in / used / wasted). Every change has a history line that is never edited.
+        match /inventory/{id} {
+          allow read: if inBranch(bid);
+          allow create, delete: if managesBranch(bid);
+          allow update: if managesBranch(bid)
+            || (inBranch(bid) && onlyChanges(['qty', 'cost', 'lastInAt', 'lastSupplier', 'updatedAt']));
+        }
+        match /stockMoves/{id} {
+          allow read: if inBranch(bid);
+          allow create: if inBranch(bid) && request.resource.data.byUid == request.auth.uid
+            && request.resource.data.type in ['in', 'use', 'waste', 'adjust', 'opening']
+            && (request.resource.data.type != 'adjust' || managesBranch(bid));
+          allow update, delete: if false;
+        }
+        match /tables/{id} {
+          allow read: if inBranch(bid) || feature('qrOrdering');
+          allow create, delete: if managesBranch(bid);
+          allow update: if managesBranch(bid) || (inBranch(bid) && onlyChanges(['status', 'billId', 'updatedAt', 'guestView']));
+        }
+        match /rooms/{id} {
+          allow read: if inBranch(bid);
+          allow write: if managesBranch(bid);
+        }
+
+        // Orders (KOTs). Lines are never removed (cancel = status "cancelled" with reason).
+        // A paid (closed) order cannot be touched, except when its bill is voided.
+        match /orders/{id} {
+          allow read: if inBranch(bid);
+          allow create: if inBranch(bid)
+            && request.resource.data.status in ['open', 'served']
+            && request.resource.data.items is list && request.resource.data.items.size() > 0 && request.resource.data.items.size() <= 60;
+          allow update: if
+            (inBranch(bid) && resource.data.status != 'closed'
+              && request.resource.data.status != 'closed'
+              && request.resource.data.items.size() >= resource.data.items.size()
+              && onlyChanges(['items', 'status', 'updatedAt']))
+            || (canBill(bid) && resource.data.status != 'closed'
+              && request.resource.data.status == 'closed'
+              && onlyChanges(['status', 'billId', 'billNo', 'payment', 'closedAt', 'updatedAt'])
+              && getAfter(branchDoc(bid, 'bills', request.resource.data.billId)).data.status == 'paid')
+            || (managesBranch(bid) && resource.data.status == 'closed'
+              && request.resource.data.status == 'served'
+              && onlyChanges(['status', 'billId', 'billNo', 'payment', 'closedAt', 'updatedAt'])
+              && getAfter(branchDoc(bid, 'bills', resource.data.billId)).data.status == 'void');
+          allow delete: if isSuper();
+        }
+
+        // Separate bill-number series per branch: branches/<bid>/counters/<fy>
+        match /counters/{fy} {
+          allow read: if inBranch(bid);
+          allow create: if perBranchSeries() && canBill(bid) && request.resource.data.next == 2
+            && existsAfter(branchDoc(bid, 'bills', fy + '_1'));
+          allow update: if perBranchSeries() && canBill(bid) && request.resource.data.next == resource.data.next + 1
+            && existsAfter(branchDoc(bid, 'bills', fy + '_' + string(resource.data.next)));
+          allow delete: if false;
+        }
+
+        // Bills. id = <fy>_<seq>. Number must be the next one of the right series; paid bills are locked.
+        match /bills/{id} {
+          allow read: if inBranch(bid);
+          allow create: if canBill(bid)
+            && id == request.resource.data.fy + '_' + string(request.resource.data.seq)
+            && (perBranchSeries()
+                ? getAfter(branchDoc(bid, 'counters', request.resource.data.fy)).data.next == request.resource.data.seq + 1
+                : getAfter(hotelCounter(request.resource.data.fy)).data.next == request.resource.data.seq + 1)
+            && request.resource.data.status in ['unpaid', 'paid']
+            && request.resource.data.rev == 1 && request.resource.data.printCount == 0
+            && request.resource.data.createdBy == request.auth.uid
+            && discountOk(bid, request.resource.data);
+          allow update: if
+            (canBill(bid) && resource.data.status == 'unpaid'
+              && request.resource.data.status in ['unpaid', 'paid']
+              && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['fy', 'seq', 'billNo', 'prefix', 'createdBy', 'createdAt', 'printCount', 'branchId'])
+              && (request.resource.data.sig == resource.data.sig || request.resource.data.rev == resource.data.rev + 1)
+              && discountOk(bid, request.resource.data))
+            || (canBill(bid) && onlyChanges(['printCount', 'lastPrintAt'])
+              && request.resource.data.printCount == resource.data.printCount + 1)
+            || (managesBranch(bid) && resource.data.status == 'paid' && request.resource.data.status == 'void'
+              && request.resource.data.voidReason is string && request.resource.data.voidReason.size() >= 3
+              && onlyChanges(['status', 'voidReason', 'voidedBy', 'voidedByName', 'voidedAt', 'updatedAt']));
+          allow delete: if false;
+        }
+
+        // Audit log: anyone working in the branch may add a line about themselves; nobody can change or delete it.
+        match /audit/{id} {
+          allow read: if managesBranch(bid);
+          allow create: if inBranch(bid) && request.resource.data.by == request.auth.uid && request.resource.data.at == request.time;
+          allow update, delete: if false;
+        }
+
+        // Orders sent by guests from the table QR. Waiters confirm them.
+        match /guestOrders/{id} {
+          // an order (1–40 dishes), or a "call waiter" request (no dishes, short message)
+          allow create: if signedIn() && feature('qrOrdering') && hotel().active == true
+            && request.resource.data.guestUid == request.auth.uid
+            && request.resource.data.status == 'pending'
+            && request.resource.data.items is list
+            && request.resource.data.note is string && request.resource.data.note.size() <= 300
+            && request.resource.data.keys().hasOnly(['kind', 'tableId', 'tableName', 'guestUid', 'guestName', 'note', 'items', 'status', 'createdAt'])
+            && ((!('kind' in request.resource.data) && request.resource.data.items.size() > 0 && request.resource.data.items.size() <= 40)
+              || (request.resource.data.get('kind', '') == 'request' && request.resource.data.items.size() == 0));
+          allow read: if inBranch(bid) || (signedIn() && resource.data.guestUid == request.auth.uid);
+          // staff confirm / reject; the guest may only take back their own order before a waiter confirms it
+          allow update: if inBranch(bid)
+            || (signedIn() && resource.data.guestUid == request.auth.uid && resource.data.status == 'pending'
+              && request.resource.data.status == 'withdrawn' && onlyChanges(['status', 'updatedAt']));
+          allow delete: if managesBranch(bid);
+        }
+      }
+    }
+  }
+}
